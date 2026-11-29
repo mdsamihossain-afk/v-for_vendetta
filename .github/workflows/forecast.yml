@@ -1,0 +1,69 @@
+name: Metaculus lean bot (20-min poll)
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Run mode"
+        required: true
+        default: tournament
+        type: choice
+        options:
+          - tournament
+          - minibench
+          - metaculus_cup
+          - market_pulse
+          - test_questions
+      tier:
+        description: "Spend tier"
+        required: true
+        default: auto
+        type: choice
+        options:
+          - auto
+          - A
+          - B
+  schedule:
+    # Every 20 minutes — 3-hour open windows get up to ~9 capture attempts.
+    - cron: "*/20 * * * *"
+
+concurrency:
+  group: metaculus-bot
+  cancel-in-progress: false
+
+jobs:
+  forecast:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v10.3.0
+        with:
+          version: "0.13.1"
+
+      - name: Install dependencies
+        # Refresh lock locally after pyproject edits: `uv lock && uv sync --group dev`
+        run: uv sync
+
+      - name: Run bot
+        run: |
+          MODE="${{ github.event.inputs.mode || 'tournament' }}"
+          TIER="${{ github.event.inputs.tier || 'auto' }}"
+          uv run python main.py --mode "$MODE" --tier "$TIER"
+        env:
+          METACULUS_TOKEN: ${{ secrets.METACULUS_TOKEN }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          ASKNEWS_CLIENT_ID: ${{ secrets.ASKNEWS_CLIENT_ID }}
+          ASKNEWS_SECRET: ${{ secrets.ASKNEWS_SECRET }}
+          FRED_API_KEY: ${{ secrets.FRED_API_KEY }}
+          # Keep MiniBench OFF until your hardened one-shot credit round.
+          ENABLE_MINIBENCH: ${{ secrets.ENABLE_MINIBENCH }}
+          FORECAST_TIER: ${{ secrets.FORECAST_TIER }}
+          MARKET_PULSE_ID: ${{ secrets.MARKET_PULSE_ID }}
+          DONATED_OPENROUTER_KEY_ENABLED: "true"
