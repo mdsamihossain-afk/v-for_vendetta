@@ -1,5 +1,7 @@
 # metaculus-dhaka-bot
 
+Metaculus bot username: **v-for_vendetta**
+
 MIT-licensed, **$0-upfront-capital** Metaculus forecasting bot for FutureEval / MiniBench, tuned for donated OpenRouter credits (OpenAI · Anthropic · Google) and free AskNews.
 
 Built on [Metaculus/metac-bot-template](https://github.com/Metaculus/metac-bot-template) (`forecasting-tools`) with lean practices inspired by [nostreambot](https://github.com/No-Stream/metaculus-bot): AskNews-first research, 3-lab ensemble, PCHIP numeric smoothing, hard probability caps, Tier A/B spend routing. **No xAI/Grok** (not on donated keys).
