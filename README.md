@@ -2,7 +2,9 @@
 
 MIT-licensed, **$0-upfront-capital** Metaculus forecasting bot for FutureEval / MiniBench, tuned for donated OpenRouter credits (OpenAI · Anthropic · Google) and free AskNews.
 
-Built on [Metaculus/metac-bot-template](https://github.com/Metaculus/metac-bot-template) (`forecasting-tools`) with lean practices inspired by [nostreambot](https://github.com/No-Stream/metaculus-bot): AskNews-first research, 3-lab median ensemble, hard probability caps, Tier A/B spend routing. **No xAI/Grok** (not on donated keys).
+Built on [Metaculus/metac-bot-template](https://github.com/Metaculus/metac-bot-template) (`forecasting-tools`) with lean practices inspired by [nostreambot](https://github.com/No-Stream/metaculus-bot): AskNews-first research, 3-lab ensemble, PCHIP numeric smoothing, hard probability caps, Tier A/B spend routing. **No xAI/Grok** (not on donated keys).
+
+Research uses the planned free feeds (AskNews, FRED, market prices, read-only Polymarket and Manifold, the resolution-source page). **Reddit search runs only when those feeds do not cover the question**, or when they return nothing. AskNews stays latest-only on MiniBench and the testing area; archive search is reserved for FutureEval and Market Pulse. A close-time gate drops the slower calls in the last 30 minutes.
 
 Ops playbook (Dhaka banking, Cup commenting, credit timing): [`docs/OPS.md`](docs/OPS.md).
 

@@ -46,8 +46,19 @@ _DEFAULT_B = {
 }
 
 
+_NON_DONATED_MARKERS = ("grok", "x-ai/", "/xai", "xai/")
+
+
 def _env_model(key: str, default: str) -> str:
-    return os.getenv(key, default)
+    model = os.getenv(key, default)
+    flag = os.getenv("DONATED_OPENROUTER_KEY_ENABLED", "").strip().lower()
+    if flag in {"1", "true", "yes"}:
+        lowered = model.lower()
+        if any(marker in lowered for marker in _NON_DONATED_MARKERS):
+            raise RuntimeError(
+                f"{key}={model} is outside the donated OpenAI, Anthropic, and Google labs"
+            )
+    return model
 
 
 def _general_llm(model: str, temperature: float = 0.3, timeout: int = 90):

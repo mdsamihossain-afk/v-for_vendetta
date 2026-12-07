@@ -1,6 +1,12 @@
 """Offline unit tests — no network."""
 
-from dhaka_bot.calibration import clip_binary, clip_mc_probs, logit_average, trimmed_median
+from dhaka_bot.calibration import (
+    aggregate_binary,
+    clip_binary,
+    clip_mc_probs,
+    logit_average,
+    trimmed_median,
+)
 from dhaka_bot.cost_guard import choose_tier
 from dhaka_bot.tiers import ForecastTier
 
@@ -21,6 +27,7 @@ def test_trimmed_median_and_logit():
     assert trimmed_median([0.1, 0.5, 0.9]) == 0.5
     mid = logit_average([0.2, 0.8])
     assert 0.45 < mid < 0.55
+    assert aggregate_binary([0.1, 0.2, 0.9], method="median") == 0.2
 
 
 def test_choose_tier_degrades():

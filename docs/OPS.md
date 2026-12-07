@@ -58,8 +58,9 @@ Run a **$0-stake, skill-based** Metaculus track from Dhaka: human Cup commenting
 | Lever | Choice here |
 | --- | --- |
 | Base | `forecasting-tools` via Metaculus template |
-| Research | AskNews raw → forecasters (no LLM researcher loop) |
-| Ensemble | 3 donated labs, median; clip binary to [0.02, 0.98] (Tier A [0.03, 0.97]) |
+| Research | AskNews raw → forecasters (no LLM researcher loop). Archive only on Tier B tournaments |
+| Research gap | Reddit search when FRED, prices, and prediction-market snapshots do not apply or return nothing |
+| Ensemble | Tier A logit average, Tier B median; clip binary to [0.02, 0.98] (Tier A [0.03, 0.97]). Numeric/date: PCHIP pointwise median |
 | Tier A | MiniBench / test (~$0.12/q target) |
 | Tier B | FutureEval / Market Pulse (~$0.32/q target) |
 | Deploy | `.github/workflows/forecast.yml` every 20 min, concurrency lock, skip already-forecasted |

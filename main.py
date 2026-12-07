@@ -3,8 +3,9 @@ Dhaka lean Metaculus bot — MIT-licensed, $0-upfront-capital stack.
 
 Synthesizes Metaculus metac-bot-template (forecasting-tools API/cost wrappers)
 with nostreambot-inspired practices: AskNews-first research (no LLM researcher
-loop), 3-lab OpenAI/Anthropic/Google ensemble, hard probability clipping, and
-Tier A/B spend routing for donated OpenRouter credit survival.
+loop), 3-lab OpenAI/Anthropic/Google ensemble, PCHIP numeric smoothing, hard
+probability clipping, and Tier A/B spend routing for donated OpenRouter credit
+survival. Reddit search fills research the planned feeds do not cover.
 """
 
 from __future__ import annotations
@@ -13,7 +14,6 @@ import argparse
 import asyncio
 import logging
 import os
-from datetime import datetime, timezone
 from typing import Literal
 
 import dotenv
@@ -28,26 +28,39 @@ from bot_helpers import (
 silence_noisy_dependencies()
 
 from forecasting_tools import (  # noqa: E402
-    AskNewsSearcher,
     BinaryPrediction,
     BinaryQuestion,
+    DatePercentile,
+    DateQuestion,
     GeneralLlm,
     MetaculusClient,
     MetaculusQuestion,
     MultipleChoiceQuestion,
+    NumericDistribution,
+    NumericQuestion,
+    Percentile,
+    PredictedOption,
     PredictedOptionList,
     ReasonedPrediction,
     clean_indents,
     structure_output,
 )
 
-from dhaka_bot.calibration import clip_binary, clip_mc_probs, trimmed_median  # noqa: E402
+from dhaka_bot.calibration import (  # noqa: E402
+    aggregate_binary,
+    aggregate_mc,
+    clip_binary,
+    sharp_disagreement,
+)
 from dhaka_bot.cost_guard import (  # noqa: E402
     budget_banner,
     choose_tier,
     openrouter_limit_remaining,
     wrap_monetary_cost_manager,
 )
+from dhaka_bot.pchip import median_pchip_knots  # noqa: E402
+from dhaka_bot.prompts import continuous_prompt  # noqa: E402
+from dhaka_bot.research import archive_allowed, gather_research  # noqa: E402
 from dhaka_bot.tiers import (  # noqa: E402
     ForecastTier,
     default_tier_for_mode,
@@ -88,47 +101,22 @@ class DhakaLeanBot(FallTemplateBot2026):
         super().__init__(*args, **kwargs)
 
     async def run_research(self, question: MetaculusQuestion) -> str:
-        """Feed raw AskNews (or cheap fallback) straight to forecasters."""
+        """AskNews plus planned free feeds. Reddit only covers what those miss."""
         async with self._concurrency_limiter:
-            researcher = self.get_llm("researcher")
-            prompt = question.question_text
-            now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-
-            if (
-                researcher == "asknews/news-summaries"
-                or str(researcher).startswith("asknews/")
-            ):
-                try:
-                    research = await AskNewsSearcher().call_preconfigured_version(
-                        "asknews/news-summaries", prompt
-                    )
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning("AskNews failed (%s); falling back to empty research", exc)
-                    research = ""
-            elif isinstance(researcher, GeneralLlm):
-                research = await researcher.invoke(
-                    clean_indents(
-                        f"""
-                        You assist a superforecaster. Summarize only dated, sourceable facts.
-                        Do not forecast. Current time: {now}.
-                        Question: {question.question_text}
-                        Resolution criteria: {question.resolution_criteria}
-                        Fine print: {question.fine_print}
-                        """
-                    )
-                )
-            else:
-                research = ""
-
-            header = (
-                f"Current UTC timestamp: {now}\n"
-                f"Resolution criteria (assume unresolved unless clearly already decided):\n"
-                f"{question.resolution_criteria}\n"
-                f"Fine print:\n{question.fine_print}\n"
+            mode = getattr(self, "run_mode", "")
+            allow_archive = archive_allowed(
+                tier_allows=self.tier_config.asknews_allow_archive,
+                mode=mode,
             )
-            combined = f"{header}\n---\nResearch:\n{research or '(no research retrieved)'}"
-            logger.info("Research for %s (%d chars)", question.page_url, len(combined))
-            return combined
+            try:
+                minutes = int(os.getenv("CLOSE_GATE_MINUTES", "30"))
+            except ValueError:
+                minutes = 30
+            return await gather_research(
+                question,
+                allow_archive=allow_archive,
+                close_gate_minutes=minutes,
+            )
 
     async def _ensemble_reasonings(self, prompt: str) -> tuple[list[str], list[str]]:
         reasonings: list[str] = []
@@ -154,34 +142,40 @@ class DhakaLeanBot(FallTemplateBot2026):
     ) -> ReasonedPrediction[float]:
         reasonings, labels = await self._ensemble_reasonings(prompt)
         preds: list[float] = []
-        parsing_instructions = clean_indents(
-            f"""
-            The text given to you is trying to give a probability forecast for a binary question.
-            {self._create_resolved_question_parsing_message()}
-            """
-        )
         for reasoning in reasonings:
-            binary_prediction: BinaryPrediction = await structure_output(
-                reasoning,
-                BinaryPrediction,
-                model=self.get_llm("parser", "llm"),
-                num_validation_samples=self._structure_output_validation_samples,
-                additional_instructions=parsing_instructions,
+            preds.append(await self._parse_binary(reasoning))
+        if (
+            self.tier_config.name is ForecastTier.A
+            and sharp_disagreement(preds)
+            and os.getenv("TIER_A_ADJUDICATE", "0").strip().lower() in {"1", "true", "yes"}
+        ):
+            adjudicator = os.getenv(
+                "TIER_A_ADJUDICATOR_MODEL", "openrouter/openai/gpt-5.1"
             )
-            preds.append(
-                clip_binary(
-                    binary_prediction.prediction_in_decimal,
-                    self.clip_lo,
-                    self.clip_hi,
+            try:
+                text = await GeneralLlm(
+                    model=adjudicator,
+                    temperature=0.2,
+                    timeout=90,
+                    allowed_tries=2,
+                ).invoke(
+                    prompt
+                    + "\n\nThe cheap panel disagrees sharply. Give your own probability."
                 )
-            )
+                preds.append(await self._parse_binary(text))
+                labels.append("adjudicator")
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Tier A adjudicator failed: %s", exc)
 
-        decimal_pred = clip_binary(trimmed_median(preds), self.clip_lo, self.clip_hi)
+        method = "logit" if self.tier_config.name is ForecastTier.A else "median"
+        decimal_pred = clip_binary(
+            aggregate_binary(preds, method=method), self.clip_lo, self.clip_hi
+        )
         per_model = ", ".join(
             f"{lab}={p:.3f}" for lab, p in zip(labels, preds, strict=False)
         )
         combined_reasoning = (
-            f"Tier {self.tier_config.name.value} ensemble median={decimal_pred:.3f} "
+            f"Tier {self.tier_config.name.value} ensemble {method}={decimal_pred:.3f} "
             f"[{per_model}]\n\n" + "\n\n---\n\n".join(reasonings)
         )
         logger.info(
@@ -194,23 +188,219 @@ class DhakaLeanBot(FallTemplateBot2026):
             prediction_value=decimal_pred, reasoning=combined_reasoning
         )
 
+    async def _parse_binary(self, reasoning: str) -> float:
+        parsing_instructions = clean_indents(
+            f"""
+            The text given to you is trying to give a probability forecast for a binary question.
+            {self._create_resolved_question_parsing_message()}
+            """
+        )
+        binary_prediction: BinaryPrediction = await structure_output(
+            reasoning,
+            BinaryPrediction,
+            model=self.get_llm("parser", "llm"),
+            num_validation_samples=self._structure_output_validation_samples,
+            additional_instructions=parsing_instructions,
+        )
+        return clip_binary(
+            binary_prediction.prediction_in_decimal,
+            self.clip_lo,
+            self.clip_hi,
+        )
+
     async def _multiple_choice_prompt_to_forecast(
         self,
         question: MultipleChoiceQuestion,
         prompt: str,
     ) -> ReasonedPrediction[PredictedOptionList]:
-        # Keep template parsing; clip option floors after a single strong call.
-        # Full MC ensembling across labs is a Phase-4 enhancement.
-        result = await super()._multiple_choice_prompt_to_forecast(question, prompt)
-        option_list = result.prediction_value
+        reasonings, labels = await self._ensemble_reasonings(prompt)
+        parsing_instructions = clean_indents(
+            f"""
+            Make sure that all option names are one of the following:
+            {question.options}
+
+            The text you are parsing may prepend these options with some variation of "Option" which you should remove if not part of the option names I just gave you.
+            Additionally, you may sometimes need to parse a 0% probability. Please do not skip options with 0% but rather make it an entry in your final list with 0% probability.
+            {self._create_resolved_question_parsing_message()}
+            """
+        )
+        rows: list[list[float]] = []
+        kept: list[str] = []
+        for reasoning, label in zip(reasonings, labels, strict=False):
+            try:
+                parsed: PredictedOptionList = await structure_output(
+                    text_to_structure=reasoning,
+                    output_type=PredictedOptionList,
+                    model=self.get_llm("parser", "llm"),
+                    num_validation_samples=self._structure_output_validation_samples,
+                    additional_instructions=parsing_instructions,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("MC member %s failed: %s", label, exc)
+                continue
+            by_name = {
+                option.option_name.lower(): option.probability
+                for option in parsed.predicted_options
+            }
+            rows.append([by_name.get(name.lower(), 0.0) for name in question.options])
+            kept.append(label)
+        if not rows:
+            raise RuntimeError(f"No multiple-choice forecast parsed for {question.page_url}")
+        probs = aggregate_mc(rows, floor=self.clip_lo / max(len(question.options), 1))
+        option_list = PredictedOptionList(
+            predicted_options=[
+                PredictedOption(option_name=name, probability=probability)
+                for name, probability in zip(question.options, probs, strict=False)
+            ]
+        )
+        combined = (
+            f"Tier {self.tier_config.name.value} MC logit-average [{', '.join(kept)}]\n\n"
+            + "\n\n---\n\n".join(reasonings)
+        )
+        return ReasonedPrediction(prediction_value=option_list, reasoning=combined)
+
+    async def _run_forecast_on_numeric(
+        self, question: NumericQuestion, research: str
+    ) -> ReasonedPrediction[NumericDistribution]:
+        upper_message, lower_message = self._create_upper_and_lower_bound_messages(question)
+        prompt = clean_indents(
+            continuous_prompt(
+                kind="numeric",
+                question_text=question.question_text,
+                background=question.background_info or "",
+                resolution=question.resolution_criteria or "",
+                fine_print=question.fine_print or "",
+                research=research,
+                unit=question.unit_of_measure or "",
+                lower_message=lower_message,
+                upper_message=upper_message,
+                conditional_note=self._get_conditional_disclaimer_if_necessary(question),
+            )
+        )
+        return await self._distribution_from_ensemble(question, prompt, kind="numeric")
+
+    async def _run_forecast_on_date(
+        self, question: DateQuestion, research: str
+    ) -> ReasonedPrediction[NumericDistribution]:
+        upper_message, lower_message = self._create_upper_and_lower_bound_messages(question)
+        prompt = clean_indents(
+            continuous_prompt(
+                kind="date",
+                question_text=question.question_text,
+                background=question.background_info or "",
+                resolution=question.resolution_criteria or "",
+                fine_print=question.fine_print or "",
+                research=research,
+                unit="",
+                lower_message=lower_message,
+                upper_message=upper_message,
+                conditional_note=self._get_conditional_disclaimer_if_necessary(question),
+            )
+        )
+        return await self._distribution_from_ensemble(question, prompt, kind="date")
+
+    async def _distribution_from_ensemble(
+        self,
+        question: NumericQuestion | DateQuestion,
+        prompt: str,
+        *,
+        kind: str,
+    ) -> ReasonedPrediction[NumericDistribution]:
+        reasonings, labels = await self._ensemble_reasonings(prompt)
+        if kind == "date":
+            parsing_instructions = clean_indents(
+                f"""
+                The text given to you is trying to give a forecast distribution for a date question.
+                - This text is trying to answer the question: "{question.question_text}".
+                {self._create_single_distribution_parsing_message(question)}
+                {self._create_resolved_question_parsing_message()}
+                - The output is given as dates/times. Format it into a valid datetime parsable string. Assume midnight UTC if no hour is given.
+                - If percentiles are not explicitly given, indicate that the answer is not explicitly given in the text.
+                """
+            )
+            output_type = list[DatePercentile]
+        else:
+            parsing_instructions = clean_indents(
+                f"""
+                The text given to you is trying to give a forecast distribution for a numeric question.
+                - This text is trying to answer the numeric question: "{question.question_text}".
+                {self._create_single_distribution_parsing_message(question)}
+                {self._create_resolved_question_parsing_message()}
+                - The units for the forecast are: {question.unit_of_measure}
+                - Turn any values that are in scientific notation into regular numbers.
+                - If percentiles are not explicitly given, indicate that the answer is not explicitly given in the text.
+                """
+            )
+            output_type = list[Percentile]
+
+        labs: list[list[tuple[float, float]]] = []
+        kept: list[str] = []
+        for reasoning, label in zip(reasonings, labels, strict=False):
+            try:
+                parsed = await structure_output(
+                    reasoning,
+                    output_type,
+                    model=self.get_llm("parser", "llm"),
+                    additional_instructions=parsing_instructions,
+                    num_validation_samples=self._structure_output_validation_samples,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("%s member %s failed: %s", kind, label, exc)
+                continue
+            if kind == "date":
+                pairs = [(item.percentile, item.value.timestamp()) for item in parsed]
+            else:
+                pairs = [(item.percentile, float(item.value)) for item in parsed]
+            labs.append(pairs)
+            kept.append(label)
+        if not labs:
+            raise RuntimeError(f"No {kind} percentile forecast parsed for {question.page_url}")
+
+        if isinstance(question, DateQuestion):
+            lower = question.lower_bound.timestamp()
+            upper = question.upper_bound.timestamp()
+        else:
+            lower = float(question.lower_bound)
+            upper = float(question.upper_bound)
+        knots = median_pchip_knots(
+            labs,
+            lower=lower,
+            upper=upper,
+            open_lower=bool(question.open_lower_bound),
+            open_upper=bool(question.open_upper_bound),
+            zero_point=question.zero_point,
+        )
+        prediction = self._cdf_or_sparse(question, knots)
+        combined = (
+            f"Tier {self.tier_config.name.value} PCHIP pointwise-median CDF "
+            f"[{', '.join(kept)}]\n\n" + "\n\n---\n\n".join(reasonings)
+        )
+        logger.info("Forecasted %s %s via PCHIP (%s)", question.page_url, kind, ", ".join(kept))
+        return ReasonedPrediction(prediction_value=prediction, reasoning=combined)
+
+    def _cdf_or_sparse(
+        self,
+        question: NumericQuestion | DateQuestion,
+        knots: list[tuple[float, float]],
+    ) -> NumericDistribution:
+        def build(pairs: list[tuple[float, float]]) -> NumericDistribution:
+            distribution = NumericDistribution.from_question(
+                [Percentile(percentile=prob, value=value) for prob, value in pairs],
+                question,
+            )
+            distribution.get_cdf()
+            return distribution
+
         try:
-            probs = [opt.probability for opt in option_list.predicted_options]
-            clipped = clip_mc_probs(probs, floor=self.clip_lo / max(len(probs), 1))
-            for opt, p in zip(option_list.predicted_options, clipped, strict=False):
-                opt.probability = p
+            return build(knots)
         except Exception as exc:  # noqa: BLE001
-            logger.warning("MC clip skipped: %s", exc)
-        return result
+            logger.warning("Dense PCHIP CDF rejected (%s); using median knots", exc)
+            sparse = [
+                pair
+                for pair in knots
+                if pair[0] in {0.1, 0.2, 0.4, 0.5, 0.6, 0.8, 0.9}
+            ]
+            return build(sparse)
 
 
 def build_bot(tier: ForecastTier, *, publish: bool) -> DhakaLeanBot:
@@ -284,6 +474,7 @@ if __name__ == "__main__":
     print(f"💳 {budget_banner(tier, remaining)}")
 
     bot = build_bot(tier, publish=publish_to_metaculus)
+    bot.run_mode = run_mode
 
     TOURNAMENT_URLS = {
         "tournament": "https://www.metaculus.com/tournament/fall-futureeval-2026/",

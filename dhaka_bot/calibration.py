@@ -31,6 +31,33 @@ def trimmed_median(values: Sequence[float]) -> float:
     return float(median(values))
 
 
+def aggregate_binary(probs: Sequence[float], *, method: str) -> float:
+    """Tier A uses an equal-weight logit average. Tier B uses a trimmed median."""
+    if method == "logit":
+        return logit_average(probs)
+    if method == "median":
+        return trimmed_median(probs)
+    raise ValueError(f"unknown binary aggregation method: {method}")
+
+
+def aggregate_mc(rows: Sequence[Sequence[float]], *, floor: float) -> list[float]:
+    """Equal-weight logit average of aligned option probabilities, then a floor."""
+    if not rows or not rows[0]:
+        raise ValueError("aggregate_mc requires at least one option row")
+    width = len(rows[0])
+    averaged = [
+        logit_average([row[index] for row in rows])
+        for index in range(width)
+    ]
+    return clip_mc_probs(averaged, floor=floor)
+
+
+def sharp_disagreement(probs: Sequence[float], gap: float = 0.35) -> bool:
+    if len(probs) < 2:
+        return False
+    return max(probs) - min(probs) >= gap
+
+
 def logit_average(probs: Sequence[float], eps: float = 1e-6) -> float:
     """Equal-weight average in logit space, then sigmoid back."""
     if not probs:
