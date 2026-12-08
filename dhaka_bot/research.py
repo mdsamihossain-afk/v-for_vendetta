@@ -1,4 +1,4 @@
-"""Parallel research: planned free feeds, then Reddit for what they do not cover.
+"""Parallel research: planned free feeds, plus Reddit for market analysis.
 
 Planned (playbook): AskNews latest-only on MiniBench and tests, latest plus
 archive on FutureEval and Market Pulse; FRED; market prices; read-only
@@ -24,7 +24,7 @@ from urllib.parse import quote, urlparse
 import requests
 
 from dhaka_bot.prompts import resolution_rules
-from dhaka_bot.reddit_research import search_reddit
+from dhaka_bot.reddit_research import is_market_analysis, search_reddit
 
 logger = logging.getLogger(__name__)
 
@@ -427,21 +427,19 @@ async def gather_research(
 
     reddit_text = ""
     reddit_reason = ""
-    if not tight and os.getenv("REDDIT_RESEARCH", "1").strip().lower() not in {"0", "false", "no"}:
-        # Reddit covers research the playbook's feed list does not: no matching
-        # specialist, or the specialist calls came back empty.
-        if not specialists:
-            reddit_reason = (
-                "outside the planned feeds (AskNews still runs; no FRED series, "
-                "market price, or prediction-market prior applies)"
-            )
-        elif not specialist_text.strip():
-            reddit_reason = "the planned FRED, price, or prediction-market feeds returned nothing"
-        if reddit_reason:
-            try:
-                reddit_text = await asyncio.to_thread(search_reddit, text)
-            except Exception as exc:  # noqa: BLE001 — research must not sink the forecast
-                logger.info("Reddit search failed: %s", exc)
+    if (
+        not tight
+        and is_market_analysis(text)
+        and os.getenv("REDDIT_RESEARCH", "1").strip().lower() not in {"0", "false", "no"}
+    ):
+        # Community read of a traded market. It still runs when Yahoo or FRED
+        # already returned a price. A blocked reddit.com search is handled
+        # inside search_reddit by searching the public archive.
+        reddit_reason = "market analysis"
+        try:
+            reddit_text = await asyncio.to_thread(search_reddit, text)
+        except Exception as exc:  # noqa: BLE001 — research must not sink the forecast
+            logger.info("Reddit search failed: %s", exc)
 
     sections = [
         resolution_rules(now.strftime("%Y-%m-%d %H:%M UTC")),

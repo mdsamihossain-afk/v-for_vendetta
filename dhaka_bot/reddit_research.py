@@ -1,10 +1,10 @@
-"""Reddit search for questions the playbook's feeds do not cover.
+"""Reddit search for market analysis.
 
-Planned feeds are AskNews, FRED, market prices, read-only prediction-market
-snapshots, and the resolution-source page. Reddit is the research channel for
-everything else: community reports, niche topics, and cases where those feeds
-come back empty. www.reddit.com blocks many server IPs, so a blocked official
-search falls back to the Arctic Shift public archive.
+Reddit is read when a question is about a traded market: a price, earnings, or
+a named commodity, index, or ticker. The posts are community discussion, not a
+resolution source. www.reddit.com blocks many server searches. The workaround
+is another search of the same market words in the Arctic Shift public archive.
+A bot check is left alone.
 """
 
 from __future__ import annotations
@@ -77,6 +77,39 @@ _KEYWORD_SUBS: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
 )
 
 _SUBREDDIT_RE = re.compile(r"\br/([A-Za-z0-9_]{2,21})\b")
+_CASHTAG_RE = re.compile(r"\$([A-Za-z]{1,5})\b")
+# Traded markets only. A bare "price" or "oil" is not enough.
+_MARKET_TERMS = (
+    "gold",
+    "silver",
+    "crude oil",
+    "crude",
+    "brent",
+    "wti",
+    "nasdaq",
+    "s&p",
+    "sp500",
+    "s&p500",
+    "dow jones",
+    "earnings",
+    "stock",
+    "stocks",
+    "share price",
+    "commodity",
+    "commodities",
+    "market cap",
+    "ticker",
+    "ipo",
+)
+
+
+def is_market_analysis(question_text: str) -> bool:
+    """True when Reddit should supply community market discussion."""
+    text = question_text or ""
+    if _CASHTAG_RE.search(text):
+        return True
+    lowered = text.lower()
+    return any(term in lowered for term in _MARKET_TERMS)
 
 
 def search_query(question_text: str) -> str:
@@ -99,6 +132,8 @@ def subreddits_for(question_text: str) -> list[str]:
     for keys, subs in _KEYWORD_SUBS:
         if any(key in lowered for key in keys):
             return list(subs[:2])
+    if is_market_analysis(question_text):
+        return ["stocks", "investing"]
     return []
 
 
@@ -245,7 +280,7 @@ def fetch_reddit_arctic(
 
 
 def search_reddit(question_text: str, *, session: requests.Session | None = None) -> str:
-    """Official Reddit search, then the archive for an inferred subreddit."""
+    """Official Reddit search, then an archive search of the same market words."""
     query = search_query(question_text)
     try:
         posts = fetch_reddit_official(query, session=session)

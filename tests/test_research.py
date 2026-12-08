@@ -5,9 +5,11 @@ from datetime import datetime, timedelta, timezone
 
 import dhaka_bot.research as research
 from dhaka_bot.reddit_research import (
+    is_market_analysis,
     parse_arctic_posts,
     parse_reddit_listing,
     search_query,
+    search_reddit,
     subreddits_for,
 )
 from dhaka_bot.research import (
@@ -89,27 +91,26 @@ def test_archive_and_close_gate_helpers():
     assert not relevant("Bangladesh election turnout", "Will gold close above 3000")
 
 
-def test_reddit_only_when_planned_feeds_do_not_cover(monkeypatch):
+def test_reddit_runs_for_market_analysis(monkeypatch):
     calls = {}
     _patch_feeds(monkeypatch, calls)
-    text = "How many seats will the opposition win on the city council?"
-    report = asyncio.run(gather_research(NumericStub(text), allow_archive=True))
-    assert "reddit" in calls
-    assert "Reddit search" in report
-    assert "yahoo" not in calls
+    council = asyncio.run(
+        gather_research(
+            NumericStub("How many seats will the opposition win on the city council?"),
+            allow_archive=True,
+        )
+    )
+    assert "reddit" not in calls
+    assert "Reddit" not in council
     assert calls["archive"] is True
 
     calls.clear()
-    asyncio.run(
+    report = asyncio.run(
         gather_research(NumericStub("What will the gold price be at year end?"), allow_archive=False)
     )
     assert "yahoo" in calls
-    assert "reddit" not in calls
-
-    calls.clear()
-    _patch_feeds(monkeypatch, calls, yahoo="")
-    asyncio.run(gather_research(NumericStub("What will the gold price be at year end?"), allow_archive=False))
     assert "reddit" in calls
+    assert "market analysis" in report
 
     calls.clear()
     asyncio.run(
@@ -129,7 +130,9 @@ def test_reddit_only_when_planned_feeds_do_not_cover(monkeypatch):
             allow_archive=True,
         )
     )
-    assert "reddit" in calls
+    assert "reddit" not in calls
+    assert is_market_analysis("What will $AAPL earn next quarter?")
+    assert not is_market_analysis("How many seats will the opposition win?")
 
 
 def test_close_gate_skips_reddit_and_archive(monkeypatch):
@@ -138,7 +141,7 @@ def test_close_gate_skips_reddit_and_archive(monkeypatch):
     soon = datetime.now(timezone.utc) + timedelta(minutes=10)
     report = asyncio.run(
         gather_research(
-            NumericStub("How many seats will the opposition win?", close_time=soon),
+            NumericStub("What will the gold price be at year end?", close_time=soon),
             allow_archive=True,
             close_gate_minutes=30,
         )
@@ -222,4 +225,46 @@ def test_reddit_parsers_and_subreddit_choice():
     assert arctic[0]["url"].endswith("/r/Gold/comments/xyz")
     assert subreddits_for("see r/Dhaka for the count") == ["Dhaka"]
     assert subreddits_for("What will gold do next") == ["Gold", "Silverbugs"]
+    assert subreddits_for("What will $AAPL do next quarter?") == ["stocks", "investing"]
     assert "seats" in search_query("How many seats will the opposition win?")
+
+
+def test_blocked_reddit_search_falls_back_to_archive_search():
+    import requests
+
+    class Response:
+        def __init__(self, status, payload):
+            self.status_code = status
+            self._payload = payload
+            self.text = "Blocked"
+
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                raise requests.HTTPError(self.text)
+
+        def json(self):
+            return self._payload
+
+    class Session:
+        def get(self, url, params=None, headers=None, timeout=None):
+            if str(url).endswith("search.json"):
+                return Response(403, {})
+            return Response(
+                200,
+                {
+                    "data": [
+                        {
+                            "title": "Gold price thread",
+                            "selftext": "traders arguing the next move",
+                            "id": "abc",
+                            "subreddit": "Gold",
+                            "created_utc": 1796601600,
+                            "score": 4,
+                        }
+                    ]
+                },
+            )
+
+    text = search_reddit("What will the gold price be?", session=Session())
+    assert "Arctic Shift archive" in text
+    assert "Gold price thread" in text
