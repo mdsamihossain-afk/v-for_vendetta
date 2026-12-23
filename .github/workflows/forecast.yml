@@ -47,11 +47,31 @@ jobs:
         with:
           version: "0.13.1"
 
+      - name: Check required credentials
+        id: credentials
+        env:
+          METACULUS_TOKEN: ${{ secrets.METACULUS_TOKEN }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+        run: |
+          if [[ -n "$METACULUS_TOKEN" && -n "$OPENROUTER_API_KEY" ]]; then
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::Forecast skipped because required GitHub Actions secrets METACULUS_TOKEN and OPENROUTER_API_KEY are not configured."
+            {
+              echo "### Forecast skipped"
+              echo
+              echo "Add the required repository secrets METACULUS_TOKEN and OPENROUTER_API_KEY under Settings → Secrets and variables → Actions to enable forecasts."
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
       - name: Install dependencies
+        if: steps.credentials.outputs.available == 'true'
         # Refresh lock locally after pyproject edits: `uv lock && uv sync --group dev`
         run: uv sync
 
       - name: Run bot
+        if: steps.credentials.outputs.available == 'true'
         run: |
           MODE="${{ github.event.inputs.mode || 'tournament' }}"
           TIER="${{ github.event.inputs.tier || 'auto' }}"
